@@ -26,14 +26,14 @@ os.environ.setdefault("FLASK_DEBUG", "false")
 
 import app as workout_app  # noqa: E402  (import must happen after env vars are set)
 
-SAMPLE_PLAN = """# Push Day
-
-- Push-up 3 x 12
-- Squat 3 x 10
-- Plank 60 seconds
-
-Finish with a short cool-down.
-"""
+SAMPLE_PLAN = json.dumps({
+    "overview": "A balanced three-day plan for strength and fat loss.",
+    "days": [{
+        "day": "Monday", "focus": "Full body",
+        "exercises": [{"name": "Push-up", "sets": "3 x 12"}, {"name": "Squat", "sets": "3 x 10"}, {"name": "Plank", "sets": "3 x 30s"}]
+    }],
+    "recovery_tip": "Rest at least one day between full-body sessions."
+})
 
 VALID_FORM = {
     "goal": "fat loss",
@@ -76,8 +76,14 @@ class WorkoutAppTestCase(unittest.TestCase):
 
         body = response.get_data(as_text=True)
         self.assertEqual(response.status_code, 200)
-        self.assertIn("<h1>Push Day</h1>", body)
-        self.assertIn("youtube.com/embed", body)  # matched exercise videos
+        self.assertIn("Weekly schedule", body)
+        self.assertIn("Full body", body)
+        self.assertIn("Rest at least one day", body)
+        self.assertIn("Save as PDF", body)
+        self.assertIn("Training days", body)
+        self.assertIn("i.ytimg.com/vi/", body)  # thumbnail tutorial cards
+        self.assertIn("videoModal", body)
+        self.assertIn("allowfullscreen", body)
 
     def test_generate_rejects_invalid_input(self):
         invalid = dict(VALID_FORM, age="200")

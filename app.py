@@ -9,6 +9,7 @@ import bleach
 import re
 import os
 import logging
+import json
 from dotenv import load_dotenv
 
 
@@ -105,6 +106,24 @@ VIDEO_MAP = {
     "dumbbell floor press": "https://www.youtube.com/embed/UixsWN8Gj5Y",
     "romanian deadlifts": "https://www.youtube.com/embed/0z6KAkzA3O4",
     "goblet squat": "https://www.youtube.com/embed/6xwGFn-J_QA"
+}
+
+PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "overview": {"type": "string"},
+        "days": {"type": "array", "minItems": 1, "maxItems": 6, "items": {
+            "type": "object", "properties": {
+                "day": {"type": "string"}, "focus": {"type": "string"},
+                "exercises": {"type": "array", "minItems": 1, "items": {
+                    "type": "object", "properties": {"name": {"type": "string"}, "sets": {"type": "string"}},
+                    "required": ["name", "sets"]
+                }}
+            }, "required": ["day", "focus", "exercises"]
+        }},
+        "recovery_tip": {"type": "string"}
+    },
+    "required": ["overview", "days", "recovery_tip"]
 }
 
 # ✅ SECURITY: Allowed values for form fields
@@ -277,7 +296,11 @@ def query_gemini(prompt):
         client = get_gemini_client()
         response = client.models.generate_content(
             model=GEMINI_MODEL,
-            contents=prompt
+            contents=prompt,
+            config=genai_types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_json_schema=PLAN_SCHEMA,
+            ),
         )
     except Exception as e:
         logger.exception("Gemini request failed for model %s", GEMINI_MODEL)
@@ -296,6 +319,35 @@ def query_gemini(prompt):
     logger.info("Successfully generated workout plan")
     return text.strip()
 
+
+def parse_workout_plan(raw_response):
+    """Return a display-safe structured plan, or None when the model response is invalid."""
+    try:
+        plan = json.loads(raw_response)
+    except (TypeError, json.JSONDecodeError):
+        return None
+
+    if not isinstance(plan, dict) or not all(isinstance(plan.get(key), str) for key in ("overview", "recovery_tip")):
+        return None
+    if not isinstance(plan.get("days"), list) or not 1 <= len(plan["days"]) <= 6:
+        return None
+
+    clean_days = []
+    for day in plan["days"]:
+        if not isinstance(day, dict) or not isinstance(day.get("day"), str) or not isinstance(day.get("focus"), str):
+            return None
+        exercises = day.get("exercises")
+        if not isinstance(exercises, list) or not exercises:
+            return None
+        clean_exercises = []
+        for exercise in exercises:
+            if not isinstance(exercise, dict) or not isinstance(exercise.get("name"), str) or not isinstance(exercise.get("sets"), str):
+                return None
+            clean_exercises.append({"name": exercise["name"].strip(), "sets": exercise["sets"].strip()})
+        clean_days.append({"day": day["day"].strip(), "focus": day["focus"].strip(), "exercises": clean_exercises})
+
+    return {"overview": plan["overview"].strip(), "days": clean_days, "recovery_tip": plan["recovery_tip"].strip()}
+
 # ✅ SECURITY: Add security headers
 @app.after_request
 def set_security_headers(response):
@@ -310,7 +362,7 @@ def set_security_headers(response):
         "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
         "font-src 'self' https://fonts.gstatic.com; "
         "frame-src https://www.youtube.com; "
-        "img-src 'self' data: blob:; "
+        "img-src 'self' data: blob: https://i.ytimg.com; "
         "connect-src 'self' https://cdnjs.cloudflare.com"
     )
     return response
@@ -356,12 +408,26 @@ def generate():
         age = int(request.form['age'])
         gender = bleach.clean(request.form['gender'])
         level = bleach.clean(request.form['level'])
+        try:
+            days_per_week = int(request.form.get('days', 4))
+        except (TypeError, ValueError):
+            return render_template(
+                "index.html", errors=["Days per week must be a whole number."], form_data=request.form
+            ), 400
+        notes = bleach.clean(request.form.get('notes', '').strip())[:500]
+
+        if not 1 <= days_per_week <= 6:
+            return render_template(
+                "index.html", errors=["Days per week must be between 1 and 6."], form_data=request.form
+            ), 400
 
         # Build prompt
         prompt = (
-            f"Generate a {time}-minute personalized workout plan for the goal: {goal}. "
+            f"Generate a {days_per_week}-day, {time}-minute personalized workout plan for the goal: {goal}. "
             f"User details: {gender}, {age} years old, {weight}kg, {height}cm tall, "
-            f"fitness level: {level}. Use {equipment if equipment else 'no equipment'}."
+            f"fitness level: {level}. Use {equipment if equipment else 'no equipment'}. "
+            f"User notes or limitations: {notes if notes else 'none'}. "
+            "Return a JSON object only. Keep exercises safe and suitable for the stated level."
         )
 
         # Query Gemini API (upstream failures surface as 503, not as a silent 500)
@@ -381,21 +447,53 @@ def generate():
                 form_data=request.form
             ), 503
 
-        # ✅ SECURITY: Convert markdown to HTML and sanitize output
-        html_workout = bleach.clean(
-            markdown.markdown(response_text),
-            tags=['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'br', 'strong', 'em', 'u'],
-            strip=True
-        )
+        plan = parse_workout_plan(response_text)
+        # A malformed provider response still gets a safe, readable result.
+        html_workout = ""
+        if plan is None:
+            logger.warning("Gemini returned invalid workout JSON; rendering safe fallback")
+            html_workout = bleach.clean(
+                markdown.markdown(response_text),
+                tags=['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'br', 'strong', 'em', 'u'],
+                strip=True
+            )
 
         # Match exercise videos
+        video_source = response_text
+        if plan:
+            video_source = " ".join(
+                exercise["name"] for day in plan["days"] for exercise in day["exercises"]
+            )
         matched_videos = []
         for key in VIDEO_MAP:
-            if re.search(rf'\b{key}\b', response_text, re.IGNORECASE):
+            if re.search(rf'\b{key}\b', video_source, re.IGNORECASE):
                 matched_videos.append((key.title(), VIDEO_MAP[key]))
 
         logger.info("Workout plan generated successfully")
-        return render_template("result.html", workout=html_workout, videos=matched_videos)
+        form_summary = [
+            f"Age {age}", f"{weight:g} kg", level.title(), f"{days_per_week} days / week", goal.title()
+        ]
+        primary_equipment = equipment.split(',')[0].strip() if equipment else "Bodyweight"
+        if equipment:
+            form_summary.extend(item.strip() for item in equipment.split(',') if item.strip())
+        plan_stats = [
+            {"value": str(days_per_week), "label": "Training days"},
+            {"value": f"{time} min", "label": "Per session"},
+            {"value": level.title(), "label": "Level"},
+            {"value": primary_equipment, "label": "Equipment"},
+        ]
+        return render_template(
+            "result.html", plan=plan, workout=html_workout, videos=matched_videos,
+            form_summary=form_summary, plan_stats=plan_stats,
+            plan_title=f"Your {days_per_week}-day workout plan"
+        )
+    except Exception:
+        logger.exception("Unexpected error while generating workout plan")
+        return render_template(
+            "index.html",
+            errors=["Something went wrong while preparing your workout plan. Please try again."],
+            form_data=request.form
+        ), 500
 
 if __name__ == '__main__':
     # ✅ SECURITY: Use environment variable for debug mode
