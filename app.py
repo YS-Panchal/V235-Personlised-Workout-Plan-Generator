@@ -4,6 +4,7 @@ from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 import google.genai as genai
 from google.genai import types as genai_types
+import openai
 import markdown
 import bleach
 import re
@@ -219,6 +220,38 @@ def get_gemini_client():
     return _gemini_client
 
 
+# ✅ OpenAI-compatible client factory for Groq (primary) and OpenRouter (fallback)
+def get_llm_client(provider: str = "groq"):
+    """Return an openai.OpenAI client configured for the given provider.
+
+    Supported providers:
+    - "groq":       https://api.groq.com/openai/v1, key from GROQ_API_KEY
+    - "openrouter": https://openrouter.ai/api/v1, key from OPENROUTER_API_KEY
+
+    max_retries=0 disables the SDK's built-in retry/backoff loop so calls
+    fail fast on Vercel serverless functions (10s default timeout). The
+    fallback decision is made by the caller (see query_llm), not by retries.
+
+    Raises:
+        ValueError: for any unknown provider name.
+    """
+    if provider == "groq":
+        return openai.OpenAI(
+            base_url="https://api.groq.com/openai/v1",
+            api_key=os.getenv("GROQ_API_KEY"),
+            max_retries=0,
+        )
+    if provider == "openrouter":
+        return openai.OpenAI(
+            base_url="https://openrouter.ai/api/v1",
+            api_key=os.getenv("OPENROUTER_API_KEY"),
+            max_retries=0,
+        )
+    raise ValueError(
+        f"Unknown LLM provider: {provider!r}. Supported providers: 'groq', 'openrouter'."
+    )
+
+
 def classify_gemini_error(error):
     """Map a Gemini SDK exception to (kind, title, user-safe message)."""
     code = getattr(error, "code", None) or getattr(error, "status_code", None)
@@ -280,44 +313,80 @@ def classify_gemini_error(error):
 
 
 
-# ✅ Gemini query function with timeout and error handling
-def query_gemini(prompt):
-    """Query Gemini API with a timeout; raises GeminiError on failure."""
-    current_key = get_api_key()
-    if not current_key:
-        logger.error("Cannot query Gemini: GEMINI_API_KEY is not set")
-        raise GeminiError(
-            "not_configured",
-            "API Key Missing",
-            "The workout service is not configured with a valid GEMINI_API_KEY environment variable."
-        )
+# The former Gemini query implementation has been replaced by query_llm() below.
+# query_gemini is retained as a backwards-compatible alias delegating to query_llm().
+
+
+# Groq-primary / OpenRouter-fallback query using OpenAI-compatible SDK
+def query_llm(prompt: str):
+    """Query Groq (primary) with OpenRouter fallback; returns (json_text, provider).
+
+    Uses the exact same prompt text and PLAN_SCHEMA via response_format that
+    the previous Gemini implementation used. Keeps max_retries=0 to avoid
+    synchronous retry loops in serverless functions.
+
+    Returns:
+        tuple: (response_json_text: str, provider_name: str)
+            provider_name is "groq" or "openrouter (fallback)"
+
+    Raises:
+        RuntimeError: if both providers fail, with a message suitable for 503.
+    """
+    request_params = {
+        "model": None,
+        "messages": [{"role": "user", "content": prompt}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "workout_plan", "schema": PLAN_SCHEMA},
+        },
+        "temperature": 0.2,
+    }
+
+    groq_error = None
+    try:
+        groq_client = get_llm_client("groq")
+        request_params["model"] = "openai/gpt-oss-120b"
+        response = groq_client.chat.completions.create(**request_params)
+        text = response.choices[0].message.content
+        if not text or not text.strip():
+            raise RuntimeError("Groq returned empty response")
+        logger.info("Successfully generated workout plan (provider=groq)")
+        return text.strip(), "groq"
+    except (openai.RateLimitError, openai.APIStatusError) as e:
+        groq_error = e
+        logger.warning("Groq rate-limited or API error, invoking OpenRouter fallback: %s", e)
+    except RuntimeError as e:
+        # e.g. empty response from Groq: still fall back to OpenRouter
+        groq_error = e
+        logger.warning("Groq returned an unusable response, invoking OpenRouter fallback: %s", e)
+    except Exception as e:
+        # e.g. missing GROQ_API_KEY (openai.OpenAIError) or network failure
+        groq_error = e
+        logger.warning("Groq request failed, invoking OpenRouter fallback: %s", e)
 
     try:
-        client = get_gemini_client()
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-            config=genai_types.GenerateContentConfig(
-                response_mime_type="application/json",
-                response_json_schema=PLAN_SCHEMA,
-            ),
-        )
+        or_client = get_llm_client("openrouter")
+        request_params["model"] = "openrouter/free"
+        response = or_client.chat.completions.create(**request_params)
+        text = response.choices[0].message.content
+        if not text or not text.strip():
+            raise RuntimeError("OpenRouter returned empty response")
+        logger.info("Successfully generated workout plan (provider=openrouter fallback)")
+        return text.strip(), "openrouter (fallback)"
+    except (openai.RateLimitError, openai.APIStatusError) as e:
+        logger.error("Both providers failed. Groq error: %s | OpenRouter error: %s", groq_error, e)
     except Exception as e:
-        logger.exception("Gemini request failed for model %s", GEMINI_MODEL)
-        kind, title, user_message = classify_gemini_error(e)
-        raise GeminiError(kind, title, user_message) from e
+        logger.error("Both providers failed. Groq error: %s | OpenRouter error: %s", groq_error, e)
 
-    text = getattr(response, "text", None)
-    if not text or not text.strip():
-        logger.error("Gemini returned an empty response for model %s", GEMINI_MODEL)
-        raise GeminiError(
-            "empty_response",
-            "Empty AI Response",
-            "The AI could not produce a workout plan. Please try again."
-        )
+    raise RuntimeError("All Service temporarily unavailable. Please try again.")
 
-    logger.info("Successfully generated workout plan")
-    return text.strip()
+
+# Backwards-compatible alias: existing callers/tests that stub query_gemini
+# keep working, but generation now goes through Groq/OpenRouter.
+def query_gemini(prompt):
+    """Legacy name kept for compatibility; delegates to query_llm()."""
+    text, _provider = query_llm(prompt)
+    return text
 
 
 def parse_workout_plan(raw_response):
@@ -430,28 +499,29 @@ def generate():
             "Return a JSON object only. Keep exercises safe and suitable for the stated level."
         )
 
-        # Query Gemini API (upstream failures surface as 503, not as a silent 500)
+        # Query Groq (primary) / OpenRouter (fallback) via unified OpenAI-compatible SDK
         try:
-            response_text = query_gemini(prompt)
-        except GeminiError as e:
-            logger.error("Workout generation failed: %s (%s)", e.kind, e.title)
-            api_error_obj = {
-                "kind": e.kind,
-                "title": e.title,
-                "message": e.user_message
-            }
+            response_text, provider_name = query_llm(prompt)
+        except RuntimeError as e:
+            logger.error("Both LLM providers failed: %s", e)
+            if (
+                request.content_type == "application/json"
+                or request.headers.get("Accept", "").startswith("application/json")
+            ):
+                return jsonify(
+                    {"error": "All Service temporarily unavailable. Please try again."}
+                ), 503
             return render_template(
                 "index.html",
-                api_error=api_error_obj,
-                errors=[e.user_message],
-                form_data=request.form
+                errors=["All Service temporarily unavailable. Please try again."],
+                form_data=request.form,
             ), 503
 
         plan = parse_workout_plan(response_text)
         # A malformed provider response still gets a safe, readable result.
         html_workout = ""
         if plan is None:
-            logger.warning("Gemini returned invalid workout JSON; rendering safe fallback")
+            logger.warning("Provider returned invalid workout JSON; rendering safe fallback")
             html_workout = bleach.clean(
                 markdown.markdown(response_text),
                 tags=['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'br', 'strong', 'em', 'u'],
@@ -469,7 +539,7 @@ def generate():
             if re.search(rf'\b{key}\b', video_source, re.IGNORECASE):
                 matched_videos.append((key.title(), VIDEO_MAP[key]))
 
-        logger.info("Workout plan generated successfully")
+        logger.info("Workout plan generated successfully (provider=%s)", provider_name)
         form_summary = [
             f"Age {age}", f"{weight:g} kg", level.title(), f"{days_per_week} days / week", goal.title()
         ]
@@ -482,6 +552,12 @@ def generate():
             {"value": level.title(), "label": "Level"},
             {"value": primary_equipment, "label": "Equipment"},
         ]
+        is_json_caller = (
+            request.content_type == "application/json"
+            or request.headers.get("Accept", "").startswith("application/json")
+        )
+        if is_json_caller:
+            return jsonify({"plan": plan, "provider": provider_name}), 200
         return render_template(
             "result.html", plan=plan, workout=html_workout, videos=matched_videos,
             form_summary=form_summary, plan_stats=plan_stats,

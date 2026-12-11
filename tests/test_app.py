@@ -4,7 +4,7 @@ Run from the project root:
 
     python -m unittest discover -s tests -v
 
-The default tests never call the real Gemini API - ``app.query_gemini`` is patched
+The default tests never call the real LLM API - ``app.query_llm`` is patched
 with a stub. Set ``RUN_LIVE_GEMINI_TEST=1`` to also run the two live tests: one that
 checks a rejected API key maps to a safe 503, and one real generation (which needs a
 valid ``GEMINI_API_KEY``).
@@ -58,7 +58,7 @@ class WorkoutAppTestCase(unittest.TestCase):
     # ---------------------------------------------------------------- helpers
     @staticmethod
     def plan_response(*_args, **_kwargs):
-        return SAMPLE_PLAN
+        return SAMPLE_PLAN, "groq"
 
     # ------------------------------------------------------------------ tests
     def test_index_renders_form_with_csrf_token(self):
@@ -70,7 +70,7 @@ class WorkoutAppTestCase(unittest.TestCase):
         self.assertIn('name="csrf_token"', body)
 
     def test_generate_returns_plan_for_valid_input(self):
-        with mock.patch.object(workout_app, "query_gemini",
+        with mock.patch.object(workout_app, "query_llm",
                                side_effect=self.plan_response):
             response = self.client.post("/generate", data=VALID_FORM)
 
@@ -95,14 +95,14 @@ class WorkoutAppTestCase(unittest.TestCase):
                       response.get_data(as_text=True))
 
     def test_generate_returns_503_when_gemini_fails(self):
-        """A failed Gemini call must be reported, never silently swallowed."""
+        """A failed LLM call must be reported, never silently swallowed."""
         with mock.patch.object(
-                workout_app, "query_gemini",
-                side_effect=workout_app.GeminiError("api_error", "Unable to generate workout.")):
+                workout_app, "query_llm",
+                side_effect=RuntimeError("All Service temporarily unavailable. Please try again.")):
             response = self.client.post("/generate", data=VALID_FORM)
 
         self.assertEqual(response.status_code, 503)
-        self.assertIn("Unable to generate workout.",
+        self.assertIn("All Service temporarily unavailable. Please try again.",
                       response.get_data(as_text=True))
 
     def test_generate_requires_csrf_token(self):
@@ -116,16 +116,14 @@ class WorkoutAppTestCase(unittest.TestCase):
         self.assertIn("CSRF", response.get_data(as_text=True))
 
     def test_query_gemini_without_api_key_raises_gemini_error(self):
-        original_key = workout_app.api_key
-        workout_app.api_key = None
-        with mock.patch.dict(os.environ, {"GEMINI_API_KEY": "", "GOOGLE_API_KEY": ""}, clear=True):
-            try:
-                with self.assertRaises(workout_app.GeminiError) as ctx:
-                    workout_app.query_gemini("test prompt")
-            finally:
-                workout_app.api_key = original_key
+        # With no provider keys configured, query_llm must fail via both
+        # providers and surface the single 503 RuntimeError (never a raw SDK error leak).
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "", "OPENROUTER_API_KEY": ""}, clear=True):
+            with self.assertRaises(RuntimeError) as ctx:
+                workout_app.query_llm("test prompt")
 
-        self.assertEqual(ctx.exception.kind, "not_configured")
+        self.assertEqual(str(ctx.exception),
+                         "All Service temporarily unavailable. Please try again.")
 
 
     def test_classify_gemini_error_maps_status_codes(self):
@@ -154,20 +152,17 @@ class WorkoutAppTestCase(unittest.TestCase):
             self.assertEqual(workout_app.get_api_key(), "AIzaTestKey456")
 
     def test_generate_renders_specific_api_error_banner(self):
+        # When both Groq and OpenRouter fail, generation surfaces a single
+        # safe 503 message (no per-provider error details are leaked to the UI).
         with mock.patch.object(
-                workout_app, "query_gemini",
-                side_effect=workout_app.GeminiError(
-                    "invalid_api_key",
-                    "API Key Authentication Error",
-                    "The Gemini API key is missing or invalid."
-                )):
+                workout_app, "query_llm",
+                side_effect=RuntimeError("All Service temporarily unavailable. Please try again.")
+        ):
             response = self.client.post("/generate", data=VALID_FORM)
 
         body = response.get_data(as_text=True)
         self.assertEqual(response.status_code, 503)
-        self.assertIn("api-error-box", body)
-        self.assertIn("API Key Authentication Error", body)
-        self.assertIn("The Gemini API key is missing or invalid.", body)
+        self.assertIn("All Service temporarily unavailable. Please try again.", body)
 
     def test_healthz(self):
         response = self.client.get("/healthz")
