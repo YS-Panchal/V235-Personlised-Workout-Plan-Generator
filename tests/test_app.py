@@ -68,6 +68,9 @@ class WorkoutAppTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('action="/generate"', body)
         self.assertIn('name="csrf_token"', body)
+        self.assertIn('brand/kinetiq-logo.svg', body)
+        self.assertIn('brand/kinetiq-favicon.svg', body)
+        self.assertIn('DIGITAL EXPERIENCE BY', body)
 
     def test_generate_returns_plan_for_valid_input(self):
         with mock.patch.object(workout_app, "query_llm",
